@@ -183,7 +183,7 @@ opts.Add(('APPEND_CCFLAGS', 'Additional C/C++ compiler flags'))
 opts.Add(('APPEND_LINKFLAGS', 'Additional linker flags'))
 opts.Add(PathVariable('WXWIN', 'Path to wxWindows library folder (e.g. C:\\Dev\\wxWidgets-2.8.10)', os.environ.get('WXWIN')))
 opts.Add(PathVariable('ZLIB_W32', 'Path to Win32 zlib library folder (e.g. C:\\Dev\\zlib-1.2.3)', os.environ.get('ZLIB_W32')))
-opts.Add(PathVariable('ZSTD_W32', 'Path to Win32 zstd library folder (e.g. C:\\Dev\\zstd-1.5.7)', os.environ.get('ZSTD_W32')))
+opts.Add(PathVariable('ZSTD_W32', 'Path to Win32 zstd library folder (e.g. C:\\Dev\\zstd-1.6.0)', os.environ.get('ZSTD_W32')))
 # build options
 opts.Add(BoolVariable('UNICODE', 'Build the Unicode version of the compiler and tools', 'yes'))
 opts.Add(BoolVariable('DEBUG', 'Build executables with debugging information', 'no'))
@@ -720,7 +720,7 @@ for stub in stubs:
 		continue
 
 	if stub == 'zstd':
-		# zstd 1.5.7 needs C99 and /alternatename (VS2005+); pre-8.0 MSVC
+		# zstd 1.6.0 needs C99 and /alternatename (VS2005+); pre-8.0 MSVC
 		# (6.0/7.0/7.1, still used for legacy x86 release builds) gets a
 		# zstd-less special build instead of a hard failure. Modern MSVC,
 		# GCC and Clang (incl. CI: windows-2022/2025, ubuntu, macos) build
