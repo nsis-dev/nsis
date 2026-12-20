@@ -1,417 +1,245 @@
 /*
  * clzma.cpp
- * 
+ *
  * This file is a part of NSIS.
- * 
+ *
  * Copyright (C) 1999-2026 Nullsoft and Contributors
- * 
+ *
  * Licensed under the zlib/libpng license (the "License");
  * you may not use this file except in compliance with the License.
- * 
+ *
  * Licence details can be found in the file COPYING.
- * 
+ *
  * This software is provided 'as-is', without any express or implied
  * warranty.
  *
  * Unicode support by Jim Park -- 08/24/2007
  */
 
-#include <algorithm> // for std::min
+#include <algorithm>
+#include <cstdlib>
 #include "clzma.h"
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+#if defined(__linux__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__CYGWIN__) || defined(__FreeBSD__)
+#include <unistd.h>
+#endif
 
 using namespace std;
 
-#ifndef _WIN32
-struct evnet_t
+void *CLZMA::SzAllocFn(ISzAllocPtr, size_t size)
 {
-  pthread_cond_t cond;
-  pthread_mutex_t mutex;
-  bool signaled;
-};
-
-HANDLE CreateEvent(void *, BOOL, BOOL, TCHAR *)
-{
-  evnet_t *event = (evnet_t *) malloc(sizeof(evnet_t));
-  if (!event)
-    return 0;
-  if (pthread_cond_init(&event->cond, NULL))
-  {
-    free(event);
-    return 0;
-  }
-  if (pthread_mutex_init(&event->mutex, NULL))
-  {
-    pthread_cond_destroy(&event->cond);
-    free(event);
-    return 0;
-  }
-  event->signaled = false;
-  return (HANDLE) event;
+  return malloc(size);
 }
 
-BOOL SetEvent(HANDLE _event)
+void CLZMA::SzFreeFn(ISzAllocPtr, void *address)
 {
-  evnet_t *event = (evnet_t *) _event;
-  if (pthread_mutex_lock(&event->mutex))
-    return FALSE;
-  event->signaled = true;
-  pthread_cond_signal(&event->cond);
-  if (pthread_mutex_unlock(&event->mutex))
-    return FALSE;
-  return TRUE;
+  free(address);
 }
 
-BOOL ResetEvent(HANDLE _event)
+CLZMA::CLZMA(): encoder_(NULL), dicSize_(0),
+  next_in(NULL), avail_in(0), next_out(NULL), avail_out(0),
+  inbuf_(NULL), inlen_(0), incap_(0),
+  outbuf_(NULL), outlen_(0), outcap_(0), outserved_(0), encoded_(false)
 {
-  evnet_t *event = (evnet_t *) _event;
-  if (pthread_mutex_lock(&event->mutex))
-    return FALSE;
-  event->signaled = false;
-  if (pthread_mutex_unlock(&event->mutex))
-    return FALSE;
-  return TRUE;
-}
-
-BOOL CloseHandle(HANDLE _event)
-{
-  BOOL ret = TRUE;
-  evnet_t *event = (evnet_t *) _event;
-  if (!event)
-    return FALSE;
-  if (pthread_cond_destroy(&event->cond))
-    ret = FALSE;
-  if (pthread_mutex_destroy(&event->mutex))
-    ret = FALSE;
-  free(event);
-  return ret;
-}
-
-#define WAIT_OBJECT_0 0
-#define INFINITE 0
-DWORD WaitForSingleObject(HANDLE _event, DWORD) {
-  DWORD ret = WAIT_OBJECT_0;
-  evnet_t *event = (evnet_t *) _event;
-  if (pthread_mutex_lock(&event->mutex))
-    return !WAIT_OBJECT_0;
-  if (!event->signaled)
-  {
-    if (pthread_cond_wait(&event->cond, &event->mutex))
-    {
-      ret = !WAIT_OBJECT_0;
-    }
-  }
-  event->signaled = false;
-  pthread_mutex_unlock(&event->mutex);
-  return ret;
-}
-
-#define WaitForMultipleObjects(x, list, y, t) WaitForSingleObject(list[0], t)
-
-#endif
-
-#ifdef _WIN32
-DWORD CLZMA::lzmaCompressThread(LPVOID lpParameter)
-#else
-void* CLZMA::lzmaCompressThread(void *lpParameter)
-#endif
-{
-  CLZMA *Compressor = (CLZMA *) lpParameter;
-  if (!Compressor)
-    return 0;
-
-  Compressor->CompressReal();
-  return 0;
-}
-
-int CLZMA::ConvertError(HRESULT result)
-{
-  if (result != S_OK)
-  {
-    if (result == E_OUTOFMEMORY)
-      return LZMA_MEM_ERROR;
-    else
-      return LZMA_IO_ERROR;
-  }
-  return C_OK;
-}
-
-CLZMA::CLZMA(): _encoder(NULL)
-{
-  _encoder = new NCompress::NLZMA::CEncoder();
-  _encoder->SetWriteEndMarkerMode(true);
-#ifdef _WIN32
-  hCompressionThread = NULL;
-#else
-  hCompressionThread = 0;
-#endif
-  hNeedIOEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
-  hIOReadyEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
-  finish = FALSE;
-  compressor_finished = TRUE;
-  hCompressionThread = 0;
-  SetNextOut(NULL, 0);
-  SetNextIn(NULL, 0);
-
-  AddRef(); // will be manually deleted, not released
+  alloc_.Alloc = SzAllocFn;
+  alloc_.Free = SzFreeFn;
 }
 
 CLZMA::~CLZMA()
 {
   End();
-  if (hNeedIOEvent)
+}
+
+void CLZMA::DestroyEncoder()
+{
+  if (encoder_)
   {
-    CloseHandle(hNeedIOEvent);
-    hNeedIOEvent = NULL;
-  }
-  if (hIOReadyEvent)
-  {
-    CloseHandle(hIOReadyEvent);
-    hIOReadyEvent = NULL;
-  }
-  if (_encoder)
-  {
-    delete _encoder;
-    _encoder = NULL;
+    LzmaEnc_Destroy(encoder_, &alloc_, &alloc_);
+    encoder_ = NULL;
   }
 }
 
 int CLZMA::Init(int level, unsigned int dicSize)
 {
+  (void)level; /* strength is controlled by SetCompressorDictSize */
   End();
-
-  compressor_finished = FALSE;
-  finish = FALSE;
-  res = C_OK;
-
-  if (!hNeedIOEvent || !hIOReadyEvent)
-  {
-    return LZMA_INIT_ERROR;
-  }
-
-  ResetEvent(hNeedIOEvent);
-  ResetEvent(hIOReadyEvent);
-
-  res = C_OK;
-
-  PROPID propdIDs [] =
-  {
-    NCoderPropID::kAlgorithm,
-    NCoderPropID::kDictionarySize,
-    NCoderPropID::kNumFastBytes
-  };
-  const int kNumProps = COUNTOF(propdIDs);
-  PROPVARIANT props[kNumProps];
-  // NCoderPropID::kAlgorithm
-  props[0].vt = VT_UI4;
-  props[0].ulVal = 2;
-  // NCoderPropID::kDictionarySize
-  props[1].vt = VT_UI4;
-  props[1].ulVal = dicSize;
-  // NCoderPropID::kNumFastBytes
-  props[2].vt = VT_UI4;
-  props[2].ulVal = 64;
-  if (_encoder->SetCoderProperties(propdIDs, props, kNumProps) != 0)
-    return LZMA_INIT_ERROR;
-  return _encoder->SetStreams(this, this, 0, 0) == S_OK ? C_OK : LZMA_INIT_ERROR;
+  dicSize_ = dicSize ? dicSize : (1u << 23);
+  return C_OK;
 }
 
 int CLZMA::End()
 {
-  // has compressor not finished?
-  if (hCompressionThread && !compressor_finished)
-  {
-    // kill compression thread
-    avail_in = 0;
-    avail_out = 0;
-    compressor_finished = TRUE;
-
-    SetEvent(hIOReadyEvent);
-#ifdef _WIN32
-    WaitForSingleObject(hCompressionThread, INFINITE);
-#else
-    pthread_join(hCompressionThread, NULL);
-#endif
-  }
-  if (hCompressionThread)
-  {
-#ifdef _WIN32
-    CloseHandle(hCompressionThread);
-    hCompressionThread = NULL;
-#else
-    pthread_detach(hCompressionThread);
-    hCompressionThread = 0;
-#endif
-  }
+  DestroyEncoder();
+  free(inbuf_); inbuf_ = NULL; inlen_ = incap_ = 0;
+  free(outbuf_); outbuf_ = NULL; outlen_ = outcap_ = outserved_ = 0;
+  encoded_ = false;
   SetNextOut(NULL, 0);
   SetNextIn(NULL, 0);
   return C_OK;
 }
 
-int CLZMA::CompressReal()
+static bool GrowBuf(Byte **buf, size_t *cap, size_t need)
 {
-  try
-  {
-    HRESULT hResult = _encoder->WriteCoderProperties(this);
-    if (hResult == S_OK)
-    {
-      while (true)
-      {
-        UINT64 inSize, outSize;
-        INT32 finished;
-        hResult = _encoder->CodeOneBlock(&inSize, &outSize, &finished);
-        if (hResult != S_OK && res == C_OK)
-          res = ConvertError(hResult);
-        if (res != C_OK)
-          break;
-        if (finished)
-        {
-          res = C_FINISHED;
-          break;
-        }
-      }
-    }
-    else
-    {
-      if (res == C_OK)
-        res = ConvertError(hResult);
-    }
-  }
-  catch (...)
-  {
-    if (res == C_OK)
-      res = LZMA_IO_ERROR;
-  }
+  if (*cap >= need)
+    return true;
+  size_t ncap = *cap ? *cap : (256 * 1024);
+  while (ncap < need)
+    ncap += ncap / 2;
+  Byte *nbuf = (Byte *) realloc(*buf, ncap);
+  if (!nbuf)
+    return false;
+  *buf = nbuf;
+  *cap = ncap;
+  return true;
+}
 
-  compressor_finished = TRUE;
-  SetEvent(hNeedIOEvent);
-  return C_OK;
+/* Logical-core detection mirroring CZstd (czstd.h): Win32 GetSystemInfo,
+ * macOS sysctlbyname, POSIX sysconf; cached after first call. */
+static int sysReadCoreCountLogical()
+{
+#if defined(_WIN32) || defined(WIN32)
+  SYSTEM_INFO sysinfo;
+  GetSystemInfo(&sysinfo);
+  return (int)sysinfo.dwNumberOfProcessors;
+#elif defined(__APPLE__)
+  int sysinfo;
+  size_t size = sizeof(int);
+  if (sysctlbyname("hw.logicalcpu", &sysinfo, &size, NULL, 0) != 0) return -1;
+  return sysinfo;
+#elif defined(__linux__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__CYGWIN__) || defined(__FreeBSD__)
+  return (int)sysconf(_SC_NPROCESSORS_ONLN);
+#else
+  return -1;
+#endif
+}
+
+static int GetLogicalCoreCount()
+{
+  static int numCores = 0;
+  if (!numCores)
+  {
+    numCores = sysReadCoreCountLogical();
+    if (numCores < 1) numCores = 1;
+  }
+  return numCores;
+}
+
+/* Mirror CZstd::getWorkerCount: stay single-threaded on 1-core hosts and
+ * for small inputs (<256 KiB). Zstd then uses cores-1 worker threads;
+ * the LZMA SDK only distinguishes numThreads==1 from >1 (enabling its
+ * two match-finder threads, bt+hash), so 2 is the equivalent here.
+ * NSIS_LZMA_THREADS optionally overrides the count. */
+static int GetLzmaThreadCount(size_t dataSize)
+{
+  if (const char *e = getenv("NSIS_LZMA_THREADS"))
+  {
+    int v = atoi(e);
+    if (v >= 1)
+      return v;
+  }
+  if (GetLogicalCoreCount() <= 1)
+    return 1;
+  if (dataSize < 256 * 1024)
+    return 1;
+  return 2;
+}
+
+int CLZMA::EncodeAll()
+{
+  int numThreads = GetLzmaThreadCount(inlen_);
+
+  if (!GrowBuf(&outbuf_, &outcap_, inlen_ + inlen_ / 2 + LZMA_PROPS_SIZE + 65536))
+    return LZMA_MEM_ERROR;
+
+  for (int attempt = 0; attempt < 4; attempt++)
+  {
+    DestroyEncoder();
+    encoder_ = LzmaEnc_Create(&alloc_);
+    if (!encoder_)
+      return LZMA_MEM_ERROR;
+
+    CLzmaEncProps props;
+    LzmaEncProps_Init(&props);
+    /* Same settings the old SDK-2006 encoder was configured with:
+     * dict from SetCompressorDictSize, lc=3/lp=0/pb=2, normal (non-fast)
+     * optimal parsing, binary-tree match finder, fast-bytes 64. */
+    props.dictSize = dicSize_;
+    props.lc = 3;
+    props.lp = 0;
+    props.pb = 2;
+    props.algo = 1; /* normal */
+    props.fb = 64;
+    props.btMode = 1; /* binary tree */
+    props.writeEndMark = 1;
+    props.numThreads = numThreads;
+    LzmaEncProps_Normalize(&props);
+
+    if (LzmaEnc_SetProps(encoder_, &props) != SZ_OK)
+      return LZMA_INIT_ERROR;
+
+    SizeT propsSize = LZMA_PROPS_SIZE;
+    SRes sres = LzmaEnc_WriteProperties(encoder_, outbuf_, &propsSize);
+    if (sres != SZ_OK)
+      return LZMA_INIT_ERROR;
+
+    SizeT destLen = outcap_ - propsSize;
+    sres = LzmaEnc_MemEncode(encoder_, outbuf_ + propsSize, &destLen,
+                             inbuf_, inlen_, 1, NULL, &alloc_, &alloc_);
+    if (sres == SZ_OK)
+    {
+      outlen_ = propsSize + destLen;
+      outserved_ = 0;
+      encoded_ = true;
+      return C_OK;
+    }
+    if (sres == SZ_ERROR_MEM)
+      return LZMA_MEM_ERROR;
+    if (sres != SZ_ERROR_OUTPUT_EOF)
+      return LZMA_IO_ERROR;
+    /* output buffer too small: grow and retry with a fresh encoder */
+    if (!GrowBuf(&outbuf_, &outcap_, outcap_ + outcap_ / 2 + 65536))
+      return LZMA_MEM_ERROR;
+  }
+  return LZMA_IO_ERROR;
 }
 
 int CLZMA::Compress(bool flush)
 {
-  if (compressor_finished)
+  if (!flush)
   {
-    // act like zlib when it comes to stream ending
-    if (flush)
-      return C_OK;
-    else
-      return LZMA_BAD_CALL;
-  }
-
-  finish = flush;
-
-  if (!hCompressionThread)
-  {
-#ifdef _WIN32
-    DWORD dwThreadId;
-
-    hCompressionThread = CreateThread(0, 0, lzmaCompressThread, (LPVOID) this, 0, &dwThreadId);
-    if (!hCompressionThread)
-#else
-    if (pthread_create(&hCompressionThread, NULL, lzmaCompressThread, (LPVOID) this))
-#endif
-      return LZMA_INIT_ERROR;
-  }
-  else
-  {
-    SetEvent(hIOReadyEvent);
-  }
-
-  HANDLE waitList[2] = {hNeedIOEvent, (HANDLE) hCompressionThread};
-  if (WaitForMultipleObjects(2, waitList, FALSE, INFINITE) != WAIT_OBJECT_0)
-  {
-    // thread ended or WaitForMultipleObjects failed
-    compressor_finished = TRUE;
-    SetEvent(hIOReadyEvent);
-    return LZMA_THREAD_ERROR;
-  }
-
-  if (compressor_finished)
-  {
-    return res;
-  }
-
-  return C_OK;
-}
-
-void CLZMA::GetMoreIO()
-{
-  SetEvent(hNeedIOEvent);
-  if (WaitForSingleObject(hIOReadyEvent, INFINITE) != WAIT_OBJECT_0)
-  {
-    compressor_finished = TRUE;
-    res = LZMA_THREAD_ERROR;
-  }
-}
-
-HRESULT CLZMA::Read(void *data, UINT32 size, UINT32 *processedSize)
-{
-  return ReadPart(data, size, processedSize);
-}
-
-HRESULT CLZMA::ReadPart(void *data, UINT32 size, UINT32 *processedSize)
-{
-  if (processedSize)
-    *processedSize = 0;
-  while (size)
-  {
-    if (!avail_in)
+    if (avail_in)
     {
-      if (finish)
-      {
-        return S_OK;
-      }
-      GetMoreIO();
-      if (!avail_in)
-      {
-        if (finish)
-        {
-          return S_OK;
-        }
-        return E_ABORT;
-      }
-      if (compressor_finished)
-        return E_ABORT;
+      if (!GrowBuf(&inbuf_, &incap_, inlen_ + avail_in))
+        return LZMA_MEM_ERROR;
+      memcpy(inbuf_ + inlen_, next_in, avail_in);
+      inlen_ += avail_in;
+      avail_in = 0;
+      next_in = NULL;
     }
-    UINT32 l = min(size, avail_in);
-    memcpy(data, next_in, l);
-    avail_in -= l;
-    size -= l;
-    next_in += l;
-    data = LPBYTE(data) + l;
-    if (processedSize)
-      *processedSize += l;
+    return C_OK;
   }
-  return S_OK;
-}
 
-HRESULT CLZMA::Write(const void *data, UINT32 size, UINT32 *processedSize)
-{
-  return WritePart(data, size, processedSize);
-}
-
-HRESULT CLZMA::WritePart(const void *data, UINT32 size, UINT32 *processedSize)
-{
-  if (processedSize)
-    *processedSize = 0;
-  while (size)
+  if (!encoded_)
   {
-    if (!avail_out)
-    {
-      GetMoreIO();
-      if (!avail_out)
-        return E_ABORT;
-    }
-    UINT32 l = min(size, avail_out);
-    memcpy(next_out, data, l);
-    avail_out -= l;
-    size -= l;
-    next_out += l;
-    data = LPBYTE(data) + l;
-    if (processedSize)
-      *processedSize += l;
+    int n = EncodeAll();
+    if (n != C_OK)
+      return n;
   }
-  return S_OK;
+  if (outserved_ >= outlen_)
+    return C_FINISHED;
+  size_t n = min((size_t) avail_out, outlen_ - outserved_);
+  if (n)
+  {
+    memcpy(next_out, outbuf_ + outserved_, n);
+    next_out += n;
+    avail_out -= (UINT) n;
+    outserved_ += n;
+  }
+  return (outserved_ >= outlen_) ? C_FINISHED : C_OK;
 }
 
 void CLZMA::SetNextIn(char *in, unsigned int size)

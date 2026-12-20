@@ -30,14 +30,12 @@ required_exehead = Split("""
 
 lzma_files = Split("""
 	clzma.cpp
-	7zip/7zGuids.cpp
-	7zip/7zip/Common/OutBuffer.cpp
-	7zip/7zip/Common/StreamUtils.cpp
-	7zip/7zip/Compress/LZ/LZInWindow.cpp
-	7zip/7zip/Compress/LZMA/LZMAEncoder.cpp
-	7zip/7zip/Compress/RangeCoder/RangeCoderBit.cpp
-	7zip/Common/Alloc.cpp
-	7zip/Common/CRC.cpp
+	lzma26/LzmaEnc.c
+	lzma26/LzFind.c
+	lzma26/LzFindMt.c
+	lzma26/LzFindOpt.c
+	lzma26/Threads.c
+	lzma26/CpuArch.c
 	7zip/LZMADecode.c
 """)
 
