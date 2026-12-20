@@ -40,14 +40,12 @@ bzip2_files = Split("""
 """)
 
 lzma_files = Split("""
-	7zip/7zGuids.cpp
-	7zip/7zip/Common/OutBuffer.cpp
-	7zip/7zip/Common/StreamUtils.cpp
-	7zip/7zip/Compress/LZ/LZInWindow.cpp
-	7zip/7zip/Compress/LZMA/LZMAEncoder.cpp
-	7zip/7zip/Compress/RangeCoder/RangeCoderBit.cpp
-	7zip/Common/Alloc.cpp
-	7zip/Common/CRC.cpp
+	lzma26/LzmaEnc.c
+	lzma26/LzFind.c
+	lzma26/LzFindMt.c
+	lzma26/LzFindOpt.c
+	lzma26/Threads.c
+	lzma26/CpuArch.c
 """)
 
 libs = Split("""
@@ -87,7 +85,7 @@ env.Append(CPPDEFINES = ['_WIN32_IE=0x0500'])
 ##### LZMA specific defines
 
 lzma_env = env.Clone()
-lzma_env.Append(CPPDEFINES = ['COMPRESS_MF_BT'])
+lzma_env.Append(CPPDEFINES = [])
 lzma_files = lzma_env.Object(lzma_files)
 
 ##### Compile makensis
